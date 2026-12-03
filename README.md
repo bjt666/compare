@@ -84,3 +84,19 @@ bash run.sh unet /root/segformer/dataset 42 --resume
 - UNetFormer 使用 GeoSeg 的固定版本解码器，源码来源与许可见 `vendor/geoseg/SOURCE.md` 和 `vendor/geoseg/LICENSE`。[GeoSeg](https://github.com/WangLibo1995/GeoSeg)
 - PUGNet 使用官方单时相 PUGNet，源码版本与校验值见 `bench_models/pugnet.py`。[PUGNet](https://github.com/Henryjiepanli/PU_RS)
 - MSEONet 的原始头部版本与校验值见 `bench_models/mseonet.py`。[MSEONet](https://github.com/HuangWBill/MSEONet)
+
+## 整景 GeoTIFF 滑窗预测
+
+支持本项目的 U-Net、DeepLabV3+、UNetFormer、PUGNet 和 MSEONet 检查点。使用训练目录中的 `config.json` 识别模型和读取归一化参数。移动了 `best.pt` 时可通过 `--config` 指定对应配置。PUGNet 和 MSEONet 需要项目准备阶段取得的上游模型源码，推理直接加载分割检查点。
+
+```bash
+/root/compare/.venv/bin/python -m pip install --only-binary=:all: -r /root/compare/requirements-mosaic.txt
+
+/root/compare/.venv/bin/python /root/compare/predict_mosaic.py \
+  --checkpoint /root/compare/outputs/pugnet_s42/checkpoints/best.pt \
+  --input /root/segformer/data/gf_scene.tif \
+  --output /root/compare/outputs/gf_scene_pugnet_mask.tif \
+  --save-probabilities
+```
+
+原始输入为 B/G/R/NIR 四波段 TIFF。默认在原图上用 `256×256` 滑窗和 `192` 步长，融合重叠区域的前景概率后输出整景掩膜。掩膜编码为 `0=背景、255=马尾藻、127=无数据`，可选概率图文件名附加 `_probability`。空间参考和原生像元网格随输出保存。已有输出请使用新的文件名。
