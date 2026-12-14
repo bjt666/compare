@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import numpy as np
 
+from .dataset import IGNORE_LABEL
+
 
 METRIC_POLICY = (
     "Dataset metrics use the sum of pixel confusion matrices (rows=GT, columns=prediction). "
     "A ratio with zero denominator is null, not 0 or 1. mIoU averages defined class IoUs. "
-    "Per-image metrics are diagnostic and are not averaged to produce dataset metrics."
+    "Per-image metrics are diagnostic and are not averaged to produce dataset metrics. "
+    "Pixels decoded as ignored are excluded."
 )
 
 
 def confusion_matrix(target: np.ndarray, prediction: np.ndarray) -> np.ndarray:
-    indices = target.reshape(-1).astype(np.int64) * 2 + prediction.reshape(-1).astype(np.int64)
+    target = target.reshape(-1)
+    valid = target != IGNORE_LABEL
+    indices = target[valid].astype(np.int64) * 2 + prediction.reshape(-1)[valid].astype(np.int64)
     return np.bincount(indices, minlength=4).reshape(2, 2).astype(np.int64)
 
 

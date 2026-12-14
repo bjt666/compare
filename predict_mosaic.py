@@ -24,8 +24,9 @@ def main() -> None:
     model_name = config["model"]
     if model_name not in MODELS:
         parser.error(f"Unsupported comparison model: {model_name}")
-    if config["input_scale"] != 2 or config["metric_grid"] != "native":
-        parser.error("Expected the comparison project's 2× input and native output grid.")
+    input_scale = config["input_scale"]
+    if input_scale not in (1, 2) or config["metric_grid"] != "native":
+        parser.error("Expected 1× or 2× input and a native output grid.")
 
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -38,7 +39,7 @@ def main() -> None:
     del checkpoint
 
     def forward(images):
-        logits = inference_logits(adapter, model(scale_input(images)))
+        logits = inference_logits(adapter, model(scale_input(images, input_scale)))
         native_grid = images[:, 0]
         return resize_scores(logits, native_grid)
 

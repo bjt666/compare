@@ -128,6 +128,8 @@ def training_loss(model_outputs, labels, criterion=None):
     """Preserve the native sum of four cross-entropies and batch contrastive term."""
     from torch.nn import functional as F
 
+    from benchmark_data.losses import pixel_cross_entropy
+
     if labels.shape[0] < 2:
         raise ValueError("PUGNet training requires at least two images per physical batch for its contrastive loss.")
     stage_losses = []
@@ -135,7 +137,8 @@ def training_loss(model_outputs, labels, criterion=None):
         logits = logits.float()
         if logits.shape[-2:] != labels.shape[-2:]:
             logits = F.interpolate(logits, size=labels.shape[-2:], mode="bilinear", align_corners=False)
-        stage_losses.append(F.cross_entropy(logits, labels))
+        stage_losses.append(pixel_cross_entropy(logits, labels))
+    # The native feature contrastive loss does not consume ground-truth masks.
     return sum(stage_losses) + model_outputs[4].float()
 
 

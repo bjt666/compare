@@ -17,6 +17,16 @@ from tqdm import tqdm
 
 DEFAULT_CHANNELS = (3, 2, 1)
 DEFAULT_BANDS = ("NIR", "R", "G")
+MASK_ENCODINGS = ("legacy", "ignore255")
+IGNORE_LABEL = 255
+
+
+def split_directories(root: Path, split: str) -> tuple[Path, Path]:
+    conventional = (root / "images" / split, root / "masks" / split)
+    split_first = (root / split / "images", root / split / "masks")
+    if all(path.is_dir() for path in split_first) and not all(path.is_dir() for path in conventional):
+        return split_first
+    return conventional
 
 
 def image_files(directory: Path) -> list[Path]:
@@ -37,12 +47,16 @@ def read_image(path: Path) -> np.ndarray:
     return image
 
 
-def read_mask(path: Path, shape: tuple[int, int]) -> np.ndarray:
+def read_mask(path: Path, shape: tuple[int, int], *, mask_encoding: str = "legacy") -> np.ndarray:
     mask = tifffile.imread(path)
     if mask.ndim != 2 or mask.shape != shape:
         raise ValueError(f"Expected mask shape {shape}, got {mask.shape}: {path}")
-    if not np.isin(mask, [0, 1, 255]).all():
+    if not np.isin(mask, [0, 1, IGNORE_LABEL]).all():
         raise ValueError(f"Binary masks must contain only 0, 1 or 255: {path}")
+    if mask_encoding == "ignore255":
+        return mask.astype(np.int64)
+    if mask_encoding != "legacy":
+        raise ValueError(f"Unknown mask encoding: {mask_encoding}")
     return (mask > 0).astype(np.int64)
 
 
@@ -57,9 +71,10 @@ def normalize_image(image: np.ndarray, channels: tuple[int, ...], mean: np.ndarr
 
 class PairedTiffDataset(Dataset):
     def __init__(self, root: Path, split: str, mean: np.ndarray, std: np.ndarray,
-                 channels: tuple[int, ...] = DEFAULT_CHANNELS, augment: bool = False) -> None:
-        self.image_dir = root / "images" / split
-        self.mask_dir = root / "masks" / split
+                 channels: tuple[int, ...] = DEFAULT_CHANNELS, augment: bool = False, *,
+                 mask_encoding: str = "legacy") -> None:
+        self.image_dir, self.mask_dir = split_directories(root, split)
+        self.mask_encoding = mask_encoding
         images = {p.name: p for p in image_files(self.image_dir)}
         masks = {p.name: p for p in image_files(self.mask_dir)}
         if images.keys() != masks.keys():
@@ -83,7 +98,7 @@ class PairedTiffDataset(Dataset):
     def __getitem__(self, index: int) -> dict:
         name = self.names[index]
         image = read_image(self.image_dir / name)
-        mask = read_mask(self.mask_dir / name, image.shape[:2])
+        mask = read_mask(self.mask_dir / name, image.shape[:2], mask_encoding=self.mask_encoding)
         if self.augment:
             if random.random() < 0.5:
                 image, mask = image[:, ::-1, :], mask[:, ::-1]
@@ -101,7 +116,8 @@ class PairedTiffDataset(Dataset):
 
 
 def compute_train_stats(root: Path, channels: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
-    paths = image_files(root / "images" / "train")
+    image_dir, _ = split_directories(root, "train")
+    paths = image_files(image_dir)
     total = np.zeros(len(channels), dtype=np.float64)
     total_sq = np.zeros(len(channels), dtype=np.float64)
     count = 0
@@ -127,8 +143,8 @@ def build_manifest(root: Path, splits: tuple[str, ...]) -> dict:
     """Record names and content hashes; the fingerprint is independent of root path."""
     records = []
     for split in splits:
-        for kind in ("images", "masks"):
-            for path in image_files(root / kind / split):
+        for directory in split_directories(root, split):
+            for path in image_files(directory):
                 records.append({"path": path.relative_to(root).as_posix(),
                                 "size": path.stat().st_size, "sha256": file_sha256(path)})
     fingerprint = hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest()

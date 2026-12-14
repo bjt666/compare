@@ -17,10 +17,12 @@ from torch import nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from benchmark_data.dataset import DEFAULT_BANDS, DEFAULT_CHANNELS, PairedTiffDataset
-from benchmark_data.dataset import build_manifest, compute_train_stats, file_sha256
+from benchmark_data.dataset import (
+    DEFAULT_BANDS, DEFAULT_CHANNELS, MASK_ENCODINGS, PairedTiffDataset, build_manifest, compute_train_stats, file_sha256,
+)
+from benchmark_data.losses import pixel_cross_entropy
 from benchmark_data.lovasz import foreground_lovasz_loss
-from benchmark_data.metrics import METRIC_POLICY, metrics_from_confusion
+from benchmark_data.metrics import METRIC_POLICY, confusion_matrix, metrics_from_confusion
 
 
 ROOT = Path(__file__).resolve().parent
@@ -50,13 +52,15 @@ def resize_scores(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
 
 def criterion(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     logits = resize_scores(logits, labels)
-    loss = F.cross_entropy(logits, labels)
+    loss = pixel_cross_entropy(logits, labels)
     lovasz = foreground_lovasz_loss(logits, labels)
     return loss if lovasz is None else loss + 0.1 * lovasz
 
 
-def scale_input(images: torch.Tensor) -> torch.Tensor:
-    return F.interpolate(images, scale_factor=2, mode="bilinear", align_corners=False)
+def scale_input(images: torch.Tensor, input_scale: int = 2) -> torch.Tensor:
+    if input_scale == 1:
+        return images
+    return F.interpolate(images, scale_factor=input_scale, mode="bilinear", align_corners=False)
 
 
 def atomic_json(path: Path, value: dict) -> None:
@@ -82,8 +86,8 @@ def write_csv(path: Path, rows: list[dict]) -> None:
     temporary.replace(path)
 
 
-def input_batch(batch: dict, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    images = scale_input(batch["image"].to(device, non_blocking=True))
+def input_batch(batch: dict, device: torch.device, input_scale: int) -> tuple[torch.Tensor, torch.Tensor]:
+    images = scale_input(batch["image"].to(device, non_blocking=True), input_scale)
     labels = batch["mask"].to(device, non_blocking=True)
     return images, labels
 
@@ -99,10 +103,10 @@ def update_epoch(model, adapter, loader, optimizer, scaler, device, args, *, che
     optimizer.zero_grad(set_to_none=True)
     total_loss, examples, updates = 0.0, 0, 0
     accumulation = args.accumulate
-    samples = len(loader.dataset)
+    samples = len(loader) * args.batch_size if loader.drop_last else len(loader.dataset)
     progress = tqdm(loader, desc="训练", leave=False)
     for i, batch in enumerate(progress):
-        images, labels = input_batch(batch, device)
+        images, labels = input_batch(batch, device, args.input_scale)
         with torch.autocast(device_type=device.type, enabled=args.amp):
             outputs = model(images)
         # Keep the pixel objective in FP32 and let native adapters select their final/auxiliary tensors.
@@ -135,29 +139,34 @@ def update_epoch(model, adapter, loader, optimizer, scaler, device, args, *, che
 
 
 @torch.inference_mode()
-def evaluate(model, adapter, loader, device) -> tuple[dict, list[dict]]:
+def evaluate(model, adapter, loader, device, input_scale: int) -> tuple[dict, list[dict]]:
     model.eval()
     matrix = np.zeros((2, 2), dtype=np.int64)
     rows = []
     for batch in tqdm(loader, desc="评估", leave=False):
-        images, labels = input_batch(batch, device)
+        images, labels = input_batch(batch, device, input_scale)
         outputs = model(images)
         scores = resize_scores(inference_logits(adapter, outputs), labels)
         if not torch.isfinite(scores).all().item():
             raise FloatingPointError("Non-finite evaluation predictions")
-        codes = (2 * labels + scores.argmax(dim=1)).flatten(1)
-        for filename, image_codes in zip(batch["name"], codes.cpu().numpy()):
-            counts = np.bincount(image_codes, minlength=4).reshape(2, 2)
+        predictions = scores.argmax(dim=1).cpu().numpy()
+        for filename, target, prediction in zip(batch["name"], labels.cpu().numpy(), predictions):
+            counts = confusion_matrix(target, prediction)
             matrix += counts
             rows.append({"filename": filename, **metrics_from_confusion(counts)})
     return metrics_from_confusion(matrix), rows
+
+
+def drop_pugnet_singleton(dataset, args) -> bool:
+    return args.model == "pugnet" and len(dataset) % args.batch_size == 1
 
 
 def make_loader(dataset, args, *, training=False, epoch=0, check=False):
     generator = torch.Generator().manual_seed(args.seed + epoch)
     return DataLoader(
         dataset, batch_size=args.batch_size if training else args.eval_batch_size,
-        shuffle=training, num_workers=0 if check else args.workers, pin_memory=args.device == "cuda",
+        shuffle=training, drop_last=training and drop_pugnet_singleton(dataset, args),
+        num_workers=0 if check else args.workers, pin_memory=args.device == "cuda",
         worker_init_fn=seed_worker, generator=generator,
     )
 
@@ -166,6 +175,10 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, choices=MODELS)
     parser.add_argument("--data-root", type=Path, default=ROOT / "dataset")
+    parser.add_argument("--mask-encoding", choices=MASK_ENCODINGS, default="legacy",
+                        help="Use ignore255 for background 0, target 1 and ignored pixels 255.")
+    parser.add_argument("--input-scale", type=int, choices=(1, 2), default=2,
+                        help="1 keeps native input dimensions. 2 is the original bilinear upscale.")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--epochs", type=int, default=100)
@@ -241,12 +254,14 @@ def main() -> None:
         "optimizer": "AdamW", "scheduler": "CosineAnnealingLR", "pretrained": not args.random_init,
         "loss": getattr(adapter, "LOSS_NAME", "CE + 0.1 × foreground Lovasz"),
         "bands": list(DEFAULT_BANDS), "band_indices_zero_based": list(DEFAULT_CHANNELS),
-        "input_scale": 2, "metric_grid": "native", "selected_by": "val_foreground_iou",
+        "input_scale": args.input_scale, "mask_encoding": args.mask_encoding,
+        "metric_grid": "native", "selected_by": "val_foreground_iou",
         "eval_precision": "fp32",
         "augmentation": "independent horizontal/vertical 0.5 and uniform quarter turns",
     }
     if previous is not None:
-        if previous["settings"] != settings or previous["dataset_fingerprint"] != manifest["fingerprint"]:
+        saved_settings = {"mask_encoding": "legacy", **previous["settings"]}
+        if saved_settings != settings or previous["dataset_fingerprint"] != manifest["fingerprint"]:
             raise SystemExit("续训设置或数据文件已改变，请核对原运行参数。")
         mean = np.asarray(previous["mean"], dtype=np.float32)
         std = np.asarray(previous["std"], dtype=np.float32)
@@ -259,10 +274,15 @@ def main() -> None:
                 raise SystemExit(f"缺少权重 {args.weights}。请先运行 setup.sh，或使用 --weights 指定文件。")
             initialization = {"filename": args.weights.name, "sha256": file_sha256(args.weights)}
 
-    datasets = {name: PairedTiffDataset(args.data_root, name, mean, std, augment=name == "train")
+    datasets = {name: PairedTiffDataset(args.data_root, name, mean, std, augment=name == "train",
+                                      mask_encoding=args.mask_encoding)
                 for name in ("train", "val", "test")}
-    if args.model == "pugnet" and (len(datasets["train"]) < 2 or len(datasets["train"]) % args.batch_size == 1):
-        raise SystemExit("PUGNet 的最后一批也需要至少两张图。请换物理 batch 大小。")
+    drop_singleton = drop_pugnet_singleton(datasets["train"], args)
+    if args.model == "pugnet" and (len(datasets["train"]) < 2 or
+                                   (drop_singleton and len(datasets["train"]) < args.batch_size)):
+        raise SystemExit("PUGNet 每个训练批次至少需要两张图。请检查训练集和 batch 大小。")
+    if drop_singleton:
+        print("PUGNet: drop one trailing singleton from the shuffled training split per epoch.", flush=True)
     print(f"{args.model} / {device} / split sizes: " + "/".join(str(len(d)) for d in datasets.values()))
     model = adapter.build(previous is None and not args.random_init, str(args.weights)).to(device)
     if hasattr(adapter, "backbone_parameters"):
@@ -289,7 +309,8 @@ def main() -> None:
         loss, _ = update_epoch(model, adapter, loader, optimizer, scaler, device, args, check=True)
         with torch.inference_mode():
             model.eval()
-            images, labels = input_batch(next(iter(make_loader(datasets["val"], args, check=True))), device)
+            batch = next(iter(make_loader(datasets["val"], args, check=True)))
+            images, labels = input_batch(batch, device, args.input_scale)
             outputs = model(images)
             scores = resize_scores(inference_logits(adapter, outputs), labels)
             if not torch.isfinite(scores).all().item():
@@ -327,6 +348,7 @@ def main() -> None:
 
     atomic_json(args.output_dir / "config.json", {
         **settings, "initialization": initialization, "data_root": str(args.data_root),
+        "dropped_training_samples_per_epoch": int(drop_singleton),
         "normalization_mean": mean.tolist(), "normalization_std": std.tolist(),
         "dataset_fingerprint": manifest["fingerprint"], "workers": args.workers,
         "eval_batch_size": args.eval_batch_size, "torch": str(torch.__version__),
@@ -343,7 +365,7 @@ def main() -> None:
             model, adapter, make_loader(datasets["train"], args, training=True, epoch=epoch),
             optimizer, scaler, device, args,
         )
-        val_metrics, _ = evaluate(model, adapter, val_loader, device)
+        val_metrics, _ = evaluate(model, adapter, val_loader, device, args.input_scale)
         value = val_metrics["foreground_iou"]
         if value is None:
             raise ValueError("Validation foreground IoU is undefined. Check validation masks.")
@@ -375,11 +397,12 @@ def main() -> None:
     model.load_state_dict(best["model"])
     best_sha = file_sha256(best_path)
     for split in ("val", "test"):
-        result, rows = evaluate(model, adapter, make_loader(datasets[split], args), device)
+        result, rows = evaluate(model, adapter, make_loader(datasets[split], args), device, args.input_scale)
         split_dir = args.output_dir / "evaluation" / split
         split_dir.mkdir(parents=True, exist_ok=True)
         atomic_json(split_dir / "metrics.json", {
             "split": split, "model": args.model, "seed": args.seed, "num_images": len(rows),
+            "ground_truth_mask_encoding": args.mask_encoding, "input_scale": args.input_scale,
             "best_epoch": best["epoch"], "best_val_iou": best["val_iou"], "checkpoint_sha256": best_sha,
             "dataset_fingerprint": manifest["fingerprint"], "policy": METRIC_POLICY, **result,
         })

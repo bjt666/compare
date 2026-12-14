@@ -12,7 +12,27 @@ dataset/
   masks/{train,val,test}/   与影像同名，单通道 TIFF，背景 0，马尾藻 1 或 255
 ```
 
-影像按 NIR/R/G 读取，以训练集均值和标准差归一化。默认将 256×256 样本双线性插到 512×512。训练和计分对齐到原始标注网格。
+影像按 NIR/R/G 读取，以训练集均值和标准差归一化。默认将 256×256 样本双线性插到 512×512。用 `--input-scale 1` 直接将 256×256 原图送入模型。训练和计分对齐到原始标注网格。
+
+### 新版 GF-1 数据集
+
+新版目录为 `train/{images,masks,preview_rgb}`、`val/{images,masks,preview_rgb}` 和 `test/{images,masks,preview_rgb}`。原目录和预览图可直接保留。该数据集标签约定为 0 背景、1 马尾藻、255 忽略像元。用 `--mask-encoding ignore255` 让有监督损失和评估排除 255；旧版训练命令沿用原标签约定。
+
+与原图输入的 SegFormer-B0 和 ABC 对比时，统一使用 `--input-scale 1` 和种子 42。已有的 Python 环境、源码和预训练权重可以继续用。每个模型指定独立输出目录。
+
+```bash
+cd /root/compare
+DATA=/root/segformer/dataset2
+bash run.sh all "$DATA" 42 --mask-encoding ignore255 --input-scale 1 --check
+
+for MODEL in unet deeplabv3plus unetformer pugnet mseonet; do
+  bash run.sh "$MODEL" "$DATA" 42 \
+    --mask-encoding ignore255 --input-scale 1 \
+    --output-dir "outputs/gf1_256_balanced_s42/$MODEL"
+done
+```
+
+这套数据有 755 张训练图。PUGNet 的物理 batch 默认为 2，每轮打乱后会跳过最后一批里单独的一张图。
 
 ## 安装与检查
 
@@ -99,4 +119,4 @@ bash run.sh unet /root/segformer/dataset 42 --resume
   --save-probabilities
 ```
 
-原始输入为 B/G/R/NIR 四波段 TIFF。默认在原图上用 `256×256` 滑窗和 `192` 步长，融合重叠区域的前景概率后输出整景掩膜。掩膜编码为 `0=背景、255=马尾藻、127=无数据`，可选概率图文件名附加 `_probability`。空间参考和原生像元网格随输出保存。已有输出请使用新的文件名。
+原始输入为 B/G/R/NIR 四波段 TIFF。默认在原图上用 `256×256` 滑窗和 `192` 步长，按训练配置中的输入倍率逐块预测，融合重叠区域的前景概率后输出整景掩膜。掩膜编码为 `0=背景、255=马尾藻、127=无数据`，可选概率图文件名附加 `_probability`。空间参考和原生像元网格随输出保存。已有输出请使用新的文件名。

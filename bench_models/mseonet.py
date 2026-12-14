@@ -22,6 +22,8 @@ from torch import nn
 from torch.nn import functional as F
 from torchvision.models import resnet101
 
+from benchmark_data.losses import pixel_cross_entropy
+
 
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM_REVISION = "feb759b61213563f97b00553aacc783b5c933230"
@@ -290,5 +292,6 @@ def training_loss(model_outputs, labels, criterion):
     coarse = F.interpolate(model_outputs.coarse.float(), size=labels.shape[-2:],
                            mode="bilinear", align_corners=False)
     point_labels = _point_sample(labels[:, None], model_outputs.point_coords, mode="nearest")
-    return F.cross_entropy(coarse, labels) + F.cross_entropy(model_outputs.point_logits.float(),
-                                                           point_labels.squeeze(1).long())
+    coarse_loss = pixel_cross_entropy(coarse, labels)
+    point_loss = pixel_cross_entropy(model_outputs.point_logits.float(), point_labels.squeeze(1).long())
+    return coarse_loss + point_loss

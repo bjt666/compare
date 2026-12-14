@@ -5,6 +5,8 @@ from torch import nn
 from torch.nn import functional as F
 from torchvision.models import resnet18
 
+from benchmark_data.dataset import IGNORE_LABEL
+from benchmark_data.losses import pixel_cross_entropy
 from vendor.geoseg.UNetFormer import Decoder
 
 from .unet import load_rgb_backbone
@@ -45,11 +47,13 @@ def training_loss(model_outputs, labels, criterion):
         for output in model_outputs
     )
     # GeoSeg and PyTorch both distribute the smoothing mass across all classes.
-    main_ce = F.cross_entropy(main_logits, labels, label_smoothing=0.05)
-    aux_ce = F.cross_entropy(aux_logits, labels, label_smoothing=0.05)
+    main_ce = pixel_cross_entropy(main_logits, labels, label_smoothing=0.05)
+    aux_ce = pixel_cross_entropy(aux_logits, labels, label_smoothing=0.05)
 
-    probabilities = main_logits.log_softmax(dim=1).exp()
-    targets = F.one_hot(labels, num_classes=2).movedim(-1, 1)
+    ignored = labels == IGNORE_LABEL
+    probabilities = main_logits.log_softmax(dim=1).exp().masked_fill(ignored.unsqueeze(1), 0)
+    targets = F.one_hot(labels.masked_fill(ignored, 0), num_classes=2).movedim(-1, 1)
+    targets = targets.masked_fill(ignored.unsqueeze(1), 0)
     dims = (0, 2, 3)
     target_count = targets.sum(dims)
     intersection = (probabilities * targets).sum(dims)
